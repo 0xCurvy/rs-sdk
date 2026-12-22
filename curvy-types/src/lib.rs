@@ -137,6 +137,33 @@ pub struct NotesTreeSnapshot {
     pub leaves: Vec<Dec>,
 }
 
+/// The notes-tree state a backend serves sync reads at.
+///
+/// Every [`SyncLeaf`] page and shard-root page read with the same `checkpoint`
+/// describes this one tree.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncCheckpoint {
+    /// Opaque identifier the backend pins later reads to.
+    pub checkpoint: String,
+    /// The notes root at this checkpoint.
+    pub notes_root: Dec,
+    /// Number of committed notes (leaves) at this checkpoint.
+    pub note_count: u64,
+    /// Depth of the notes tree.
+    pub tree_depth: u32,
+    /// Height of each shard: a shard holds `2^shard_height` leaves.
+    pub shard_height: u32,
+    /// Number of completed shards: `shard_count << shard_height <= note_count`.
+    pub shard_count: u64,
+}
+
+/// One committed note at its position in the notes tree.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncLeaf {
+    pub leaf_index: u64,
+    pub note_id: Dec,
+}
+
 /// A decoded `CommittedNotes(batchIndex, noteIds)`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommittedNotesEvent {

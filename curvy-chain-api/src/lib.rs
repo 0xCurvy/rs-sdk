@@ -13,7 +13,7 @@
 use async_trait::async_trait;
 use curvy_types::{
     Addr, AggregatorState, CommittedNotesEvent, CommittedNullifiersEvent, Dec, FeeConfig,
-    NotesTreeSnapshot, PendingNotesEvent, RawTx, TxOutcome,
+    NotesTreeSnapshot, PendingNotesEvent, RawTx, SyncCheckpoint, SyncLeaf, TxOutcome,
 };
 
 /// A backend-neutral chain error.
@@ -76,6 +76,40 @@ pub trait NoteIndexSource: Send + Sync {
     /// `Ok(None)` instructs the caller to fold the event log instead.
     async fn notes_tree_snapshot(&self) -> Result<Option<NotesTreeSnapshot>> {
         Ok(None)
+    }
+
+    /// The latest checkpoint the backend serves sync reads at.
+    ///
+    /// `Ok(None)` means the backend has no checkpoint yet. A backend without
+    /// checkpoint-pinned reads returns [`ChainError::Unsupported`], and the caller then
+    /// uses [`Self::notes_tree_snapshot`] or the event log.
+    async fn sync_checkpoint(&self) -> Result<Option<SyncCheckpoint>> {
+        Err(ChainError::Unsupported(
+            "checkpoint-pinned sync reads are not supported by this backend".to_string(),
+        ))
+    }
+
+    /// Up to `first` committed notes at `checkpoint`, in leaf order from `from_index`.
+    ///
+    /// An empty page before the checkpoint's `note_count` is a backend fault.
+    async fn sync_notes(
+        &self,
+        checkpoint: &str,
+        from_index: u64,
+        first: u32,
+    ) -> Result<Vec<SyncLeaf>> {
+        let _ = (checkpoint, from_index, first);
+        Err(ChainError::Unsupported(
+            "checkpoint-pinned sync reads are not supported by this backend".to_string(),
+        ))
+    }
+
+    /// Up to `first` completed shard roots at `checkpoint`, in shard order from `from_index`.
+    async fn shard_roots(&self, checkpoint: &str, from_index: u64, first: u32) -> Result<Vec<Dec>> {
+        let _ = (checkpoint, from_index, first);
+        Err(ChainError::Unsupported(
+            "checkpoint-pinned sync reads are not supported by this backend".to_string(),
+        ))
     }
 }
 

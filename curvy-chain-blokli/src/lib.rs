@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use curvy_chain_api::{ChainError, NoteIndexSource, Result, TxSubmitter};
 use curvy_types::{
     CommittedNotesEvent, CommittedNullifiersEvent, Dec, NotesTreeSnapshot, PendingNotesEvent,
-    RawTx, TxOutcome,
+    RawTx, SyncCheckpoint, SyncLeaf, TxOutcome,
 };
 
 const SYNC_MUTATION: &str = r#"
@@ -78,10 +78,32 @@ const SYNC_CHECKPOINT_QUERY: &str = r#"
 query {
   curvySyncCheckpoint {
     __typename
-    ... on CurvySyncCheckpoint { blockHash blockNumber noteCount notesRoot treeDepth }
+    ... on CurvySyncCheckpoint {
+      blockHash blockNumber noteCount notesRoot treeDepth shardHeight shardCount
+    }
     ... on QueryFailedError { code message }
   }
 }"#;
+
+const SHARD_ROOTS_QUERY: &str = r#"
+query ($checkpoint: Hex32!, $fromIndex: UInt64, $first: Int!) {
+  curvyShardRoots(checkpoint: $checkpoint, fromIndex: $fromIndex, first: $first) {
+    __typename
+    ... on CurvyShardRootPage {
+      checkpoint
+      shardRoots { shardIndex root }
+      nextIndex
+      total
+    }
+    ... on QueryFailedError { code message }
+  }
+}"#;
+
+/// Depth of the production notes tree.
+const NOTES_TREE_DEPTH: u64 = 30;
+
+/// Height of each production notes-tree shard.
+const NOTES_SHARD_HEIGHT: u64 = 14;
 
 const SYNC_NOTES_QUERY: &str = r#"
 query ($checkpoint: Hex32!, $fromIndex: UInt64, $first: Int!) {
@@ -262,18 +284,6 @@ impl BlokliChain {
 }
 
 // Field decoding.
-
-/// Append a leaf at its declared position.
-fn push_dense_leaf(leaves: &mut Vec<Dec>, leaf_index: u64, note_id: Dec) -> Result<()> {
-    if leaf_index != leaves.len() as u64 {
-        return Err(ChainError::Decode(format!(
-            "curvySyncNotes returned leaf {leaf_index} where {} was expected",
-            leaves.len()
-        )));
-    }
-    leaves.push(note_id);
-    Ok(())
-}
 
 /// Test whether a union response reports `NOT_FOUND`.
 pub(crate) fn is_not_found(response: &serde_json::Value, field: &str) -> bool {
@@ -509,80 +519,227 @@ impl NoteIndexSource for BlokliChain {
 
     async fn notes_tree_snapshot(&self) -> Result<Option<NotesTreeSnapshot>> {
         // Only `NOT_FOUND` selects the event-log fallback.
-        let response = self
-            .gql(SYNC_CHECKPOINT_QUERY, serde_json::json!({}))
-            .await?;
-        let checkpoint_node = match union_node(&response, "curvySyncCheckpoint") {
-            Ok(node) => node,
-            Err(_) if is_not_found(&response, "curvySyncCheckpoint") => return Ok(None),
-            Err(error) => return Err(error),
+        let Some(checkpoint) = self.latest_checkpoint().await? else {
+            return Ok(None);
         };
-        let checkpoint = string_field(checkpoint_node, "blockHash")?;
-        let notes_root = hex32_field(checkpoint_node, "notesRoot")?;
-        let total = u64_field(checkpoint_node, "noteCount")?;
-        let tree_depth = u64_field(checkpoint_node, "treeDepth")?;
-        if tree_depth != 30 || total > (1u64 << tree_depth) {
-            return Err(ChainError::Decode(format!(
-                "invalid Curvy checkpoint shape: depth {tree_depth}, {total} notes"
-            )));
-        }
+        let total = checkpoint.note_count;
 
         // Grow storage only as validated pages arrive.
         let mut leaves: Vec<Dec> = Vec::new();
         while (leaves.len() as u64) < total {
-            let page = self
-                .gql(
-                    SYNC_NOTES_QUERY,
-                    serde_json::json!({
-                        "checkpoint": checkpoint,
-                        "fromIndex": leaves.len().to_string(),
-                        "first": CURVY_EVENT_PAGE_SIZE,
-                    }),
+            let (page, page_total) = self
+                .sync_notes_page(
+                    &checkpoint.checkpoint,
+                    leaves.len() as u64,
+                    CURVY_EVENT_PAGE_SIZE as u32,
                 )
                 .await?;
-            let node = union_node(&page, "curvySyncNotes")?;
-            if string_field(node, "checkpoint")? != checkpoint {
-                return Err(ChainError::Decode(
-                    "curvySyncNotes changed checkpoint mid-snapshot".to_string(),
-                ));
-            }
-            if u64_field(node, "total")? != total {
+            if page_total != total {
                 return Err(ChainError::Decode(
                     "curvySyncNotes changed total mid-snapshot".to_string(),
                 ));
             }
-            let rows = node
-                .get("notes")
-                .and_then(serde_json::Value::as_array)
-                .ok_or_else(|| {
-                    ChainError::Decode(format!("missing curvySyncNotes.notes: {node}"))
-                })?;
-            if rows.is_empty() {
-                return Err(ChainError::Decode(format!(
-                    "curvySyncNotes stalled at leaf {} of {total}",
-                    leaves.len()
-                )));
-            }
-            for row in rows {
-                if leaves.len() as u64 >= total {
-                    return Err(ChainError::Decode(format!(
-                        "curvySyncNotes returned more than checkpoint total {total}"
-                    )));
-                }
-                push_dense_leaf(
-                    &mut leaves,
-                    u64_field(row, "leafIndex")?,
-                    hex32_field(row, "noteId")?,
-                )?;
-            }
+            leaves.extend(page.into_iter().map(|leaf| leaf.note_id));
         }
 
         Ok(Some(NotesTreeSnapshot {
-            checkpoint,
-            notes_root,
+            checkpoint: checkpoint.checkpoint,
+            notes_root: checkpoint.notes_root,
             leaves,
         }))
     }
+
+    async fn sync_checkpoint(&self) -> Result<Option<SyncCheckpoint>> {
+        self.latest_checkpoint().await
+    }
+
+    async fn sync_notes(
+        &self,
+        checkpoint: &str,
+        from_index: u64,
+        first: u32,
+    ) -> Result<Vec<SyncLeaf>> {
+        Ok(self.sync_notes_page(checkpoint, from_index, first).await?.0)
+    }
+
+    async fn shard_roots(&self, checkpoint: &str, from_index: u64, first: u32) -> Result<Vec<Dec>> {
+        let response = self
+            .gql(
+                SHARD_ROOTS_QUERY,
+                serde_json::json!({
+                    "checkpoint": checkpoint,
+                    "fromIndex": from_index.to_string(),
+                    "first": page_size(first),
+                }),
+            )
+            .await?;
+        decode_shard_roots_page(
+            union_node(&response, "curvyShardRoots")?,
+            checkpoint,
+            from_index,
+        )
+    }
+}
+
+impl BlokliChain {
+    /// The latest `curvySyncCheckpoint`, or `None` when blokli reports `NOT_FOUND`.
+    async fn latest_checkpoint(&self) -> Result<Option<SyncCheckpoint>> {
+        let response = self
+            .gql(SYNC_CHECKPOINT_QUERY, serde_json::json!({}))
+            .await?;
+        match union_node(&response, "curvySyncCheckpoint") {
+            Ok(node) => decode_checkpoint(node).map(Some),
+            Err(_) if is_not_found(&response, "curvySyncCheckpoint") => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// One validated `curvySyncNotes` page and the checkpoint total it reports.
+    async fn sync_notes_page(
+        &self,
+        checkpoint: &str,
+        from_index: u64,
+        first: u32,
+    ) -> Result<(Vec<SyncLeaf>, u64)> {
+        let response = self
+            .gql(
+                SYNC_NOTES_QUERY,
+                serde_json::json!({
+                    "checkpoint": checkpoint,
+                    "fromIndex": from_index.to_string(),
+                    "first": page_size(first),
+                }),
+            )
+            .await?;
+        decode_sync_notes_page(
+            union_node(&response, "curvySyncNotes")?,
+            checkpoint,
+            from_index,
+        )
+    }
+}
+
+/// `first`, capped at the largest page blokli accepts.
+fn page_size(first: u32) -> i64 {
+    i64::from(first).clamp(1, CURVY_EVENT_PAGE_SIZE)
+}
+
+/// Decode a `CurvySyncCheckpoint` with the production tree geometry.
+fn decode_checkpoint(node: &serde_json::Value) -> Result<SyncCheckpoint> {
+    let checkpoint = string_field(node, "blockHash")?;
+    let notes_root = hex32_field(node, "notesRoot")?;
+    let note_count = u64_field(node, "noteCount")?;
+    let tree_depth = u64_field(node, "treeDepth")?;
+    let shard_height = u64_field(node, "shardHeight")?;
+    let shard_count = u64_field(node, "shardCount")?;
+    let completed_leaves = shard_count.checked_mul(1u64 << NOTES_SHARD_HEIGHT);
+    if tree_depth != NOTES_TREE_DEPTH
+        || shard_height != NOTES_SHARD_HEIGHT
+        || note_count > (1u64 << tree_depth)
+        || completed_leaves.is_none_or(|leaves| {
+            leaves > note_count || note_count - leaves >= 1u64 << NOTES_SHARD_HEIGHT
+        })
+    {
+        return Err(ChainError::Decode(format!(
+            "invalid Curvy checkpoint shape: depth {tree_depth}, shard height {shard_height}, \
+             {shard_count} shards, {note_count} notes"
+        )));
+    }
+    Ok(SyncCheckpoint {
+        checkpoint,
+        notes_root,
+        note_count,
+        tree_depth: tree_depth as u32,
+        shard_height: shard_height as u32,
+        shard_count,
+    })
+}
+
+/// Decode a `CurvySyncNotePage` requested at `checkpoint` from `from_index`.
+///
+/// Leaves must start at `from_index`, be dense and stay below the page's total; an
+/// empty page is accepted only at or past that total.
+fn decode_sync_notes_page(
+    node: &serde_json::Value,
+    checkpoint: &str,
+    from_index: u64,
+) -> Result<(Vec<SyncLeaf>, u64)> {
+    if string_field(node, "checkpoint")? != checkpoint {
+        return Err(ChainError::Decode(
+            "curvySyncNotes changed checkpoint mid-snapshot".to_string(),
+        ));
+    }
+    let total = u64_field(node, "total")?;
+    let rows = node
+        .get("notes")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| ChainError::Decode(format!("missing curvySyncNotes.notes: {node}")))?;
+    if rows.is_empty() && from_index < total {
+        return Err(ChainError::Decode(format!(
+            "curvySyncNotes stalled at leaf {from_index} of {total}"
+        )));
+    }
+    let mut note_ids = Vec::with_capacity(rows.len());
+    for row in rows {
+        let leaf_index = u64_field(row, "leafIndex")?;
+        if leaf_index >= total {
+            return Err(ChainError::Decode(format!(
+                "curvySyncNotes returned more than checkpoint total {total}"
+            )));
+        }
+        let expected = from_index + note_ids.len() as u64;
+        if leaf_index != expected {
+            return Err(ChainError::Decode(format!(
+                "curvySyncNotes returned leaf {leaf_index} where {expected} was expected"
+            )));
+        }
+        note_ids.push(hex32_field(row, "noteId")?);
+    }
+    let leaves = note_ids
+        .into_iter()
+        .enumerate()
+        .map(|(offset, note_id)| SyncLeaf {
+            leaf_index: from_index + offset as u64,
+            note_id,
+        })
+        .collect();
+    Ok((leaves, total))
+}
+
+/// Decode a `CurvyShardRootPage` requested at `checkpoint` from `from_index`.
+fn decode_shard_roots_page(
+    node: &serde_json::Value,
+    checkpoint: &str,
+    from_index: u64,
+) -> Result<Vec<Dec>> {
+    if string_field(node, "checkpoint")? != checkpoint {
+        return Err(ChainError::Decode(
+            "curvyShardRoots changed checkpoint mid-read".to_string(),
+        ));
+    }
+    let total = u64_field(node, "total")?;
+    let rows = node
+        .get("shardRoots")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| ChainError::Decode(format!("missing curvyShardRoots.shardRoots: {node}")))?;
+    if rows.is_empty() && from_index < total {
+        return Err(ChainError::Decode(format!(
+            "curvyShardRoots stalled at shard {from_index} of {total}"
+        )));
+    }
+    let mut roots = Vec::with_capacity(rows.len());
+    for row in rows {
+        let shard_index = u64_field(row, "shardIndex")?;
+        let expected = from_index + roots.len() as u64;
+        if shard_index != expected || shard_index >= total {
+            return Err(ChainError::Decode(format!(
+                "curvyShardRoots returned shard {shard_index} where {expected} of {total} was \
+                 expected"
+            )));
+        }
+        roots.push(hex32_field(row, "root")?);
+    }
+    Ok(roots)
 }
 
 #[async_trait]
@@ -754,21 +911,119 @@ mod tests {
         assert!(!base.same_event(&next_log));
     }
 
+    fn notes_page(checkpoint: &str, total: u64, indices: &[u64]) -> serde_json::Value {
+        serde_json::json!({
+            "__typename": "CurvySyncNotePage",
+            "checkpoint": checkpoint,
+            "total": total.to_string(),
+            "notes": indices
+                .iter()
+                .map(|index| serde_json::json!({
+                    "leafIndex": index.to_string(),
+                    "noteId": format!("0x{:064x}", index + 100),
+                }))
+                .collect::<Vec<_>>(),
+        })
+    }
+
     #[test]
-    fn dense_leaves_append_in_order() {
-        let mut leaves = Vec::new();
-        push_dense_leaf(&mut leaves, 0, "11".into()).unwrap();
-        push_dense_leaf(&mut leaves, 1, "22".into()).unwrap();
-        assert_eq!(leaves, vec!["11".to_string(), "22".to_string()]);
+    fn dense_leaves_decode_from_the_requested_index() {
+        let (leaves, total) =
+            decode_sync_notes_page(&notes_page("0xc", 9, &[4, 5]), "0xc", 4).unwrap();
+        assert_eq!(total, 9);
+        assert_eq!(
+            leaves,
+            vec![
+                SyncLeaf {
+                    leaf_index: 4,
+                    note_id: "104".into()
+                },
+                SyncLeaf {
+                    leaf_index: 5,
+                    note_id: "105".into()
+                },
+            ]
+        );
     }
 
     #[test]
     fn a_gap_or_repeat_in_leaf_indices_is_rejected() {
-        let mut skipped = vec!["11".to_string()];
-        assert!(push_dense_leaf(&mut skipped, 2, "33".into()).is_err());
+        assert!(decode_sync_notes_page(&notes_page("0xc", 9, &[0, 2]), "0xc", 0).is_err());
+        assert!(decode_sync_notes_page(&notes_page("0xc", 9, &[0, 0]), "0xc", 0).is_err());
+        assert!(decode_sync_notes_page(&notes_page("0xc", 9, &[1]), "0xc", 0).is_err());
+    }
 
-        let mut repeated = vec!["11".to_string(), "22".to_string()];
-        assert!(push_dense_leaf(&mut repeated, 1, "33".into()).is_err());
+    #[test]
+    fn a_page_past_its_total_or_from_another_checkpoint_is_rejected() {
+        assert!(decode_sync_notes_page(&notes_page("0xc", 2, &[1, 2]), "0xc", 1).is_err());
+        assert!(decode_sync_notes_page(&notes_page("0xd", 9, &[0]), "0xc", 0).is_err());
+    }
+
+    #[test]
+    fn an_empty_page_is_a_stall_only_before_the_total() {
+        assert!(decode_sync_notes_page(&notes_page("0xc", 3, &[]), "0xc", 1).is_err());
+        let (leaves, _) = decode_sync_notes_page(&notes_page("0xc", 3, &[]), "0xc", 3).unwrap();
+        assert!(leaves.is_empty());
+    }
+
+    fn checkpoint_node(note_count: u64, shard_height: u64, shard_count: u64) -> serde_json::Value {
+        serde_json::json!({
+            "__typename": "CurvySyncCheckpoint",
+            "blockHash": "0xc",
+            "blockNumber": "7",
+            "noteCount": note_count.to_string(),
+            "notesRoot": format!("0x{:064x}", 42),
+            "treeDepth": 30,
+            "shardHeight": shard_height,
+            "shardCount": shard_count.to_string(),
+        })
+    }
+
+    #[test]
+    fn a_production_checkpoint_decodes() {
+        let checkpoint = decode_checkpoint(&checkpoint_node(40_000, 14, 2)).unwrap();
+        assert_eq!(checkpoint.checkpoint, "0xc");
+        assert_eq!(checkpoint.notes_root, "42");
+        assert_eq!(checkpoint.note_count, 40_000);
+        assert_eq!(checkpoint.shard_height, 14);
+        assert_eq!(checkpoint.shard_count, 2);
+    }
+
+    #[test]
+    fn a_checkpoint_with_inconsistent_geometry_is_rejected() {
+        assert!(decode_checkpoint(&checkpoint_node(40_000, 13, 2)).is_err());
+        assert!(decode_checkpoint(&checkpoint_node(40_000, 14, 3)).is_err());
+        assert!(decode_checkpoint(&checkpoint_node(40_000, 14, 1)).is_err());
+        assert!(decode_checkpoint(&checkpoint_node(16_384, 14, 1)).is_ok());
+        assert!(decode_checkpoint(&checkpoint_node(16_384, 14, 0)).is_err());
+    }
+
+    fn roots_page(checkpoint: &str, total: u64, indices: &[u64]) -> serde_json::Value {
+        serde_json::json!({
+            "__typename": "CurvyShardRootPage",
+            "checkpoint": checkpoint,
+            "total": total.to_string(),
+            "nextIndex": "0",
+            "shardRoots": indices
+                .iter()
+                .map(|index| serde_json::json!({
+                    "shardIndex": index.to_string(),
+                    "root": format!("0x{:064x}", index + 7),
+                }))
+                .collect::<Vec<_>>(),
+        })
+    }
+
+    #[test]
+    fn shard_roots_decode_densely_from_the_requested_index() {
+        assert_eq!(
+            decode_shard_roots_page(&roots_page("0xc", 3, &[1, 2]), "0xc", 1).unwrap(),
+            vec!["8".to_string(), "9".to_string()]
+        );
+        assert!(decode_shard_roots_page(&roots_page("0xc", 3, &[0, 2]), "0xc", 0).is_err());
+        assert!(decode_shard_roots_page(&roots_page("0xc", 1, &[0, 1]), "0xc", 0).is_err());
+        assert!(decode_shard_roots_page(&roots_page("0xd", 3, &[0]), "0xc", 0).is_err());
+        assert!(decode_shard_roots_page(&roots_page("0xc", 3, &[]), "0xc", 0).is_err());
     }
 
     /// `blokli.test` reaches the local listener only through the client's DNS override.

@@ -157,7 +157,7 @@ test asserts no transaction reports another backend.
 | seam | blokli query |
 |---|---|
 | `TxSubmitter` | `sendTransactionSync` |
-| `NoteIndexSource` | `curvySyncCheckpoint` + `curvySyncNotes`, `curvyPendingNotes`, `curvyCommittedNullifiers` |
+| `NoteIndexSource` | `curvySyncCheckpoint` + `curvyShardRoots` + `curvySyncNotes`, `curvyPendingNotes`, `curvyCommittedNullifiers` |
 | `RootAnchor` | `curvyAggregatorState`, `curvyValidNotesRoot`, `curvyNoteStatus` |
 | `FeeConfigSource` | `curvyVaultFees`, `curvyAggregatorFees`, `curvyVaultTokenCount` + `curvyVaultToken` |
 | `BalanceReader` | `nativeBalance`, `transactionCount`, `chainInfo` |
@@ -179,17 +179,58 @@ exclusive `after`-cursor pagination followed to exhaustion. Blokli caps `first` 
 1000, so a single unpaged read silently truncates a busy chain and yields a wrong
 root.
 
-### Rebuilding the notes tree
+### The notes tree
 
-`sync()` prefers a **checkpoint-pinned snapshot**: `curvySyncCheckpoint` yields an
-immutable `(blockHash, noteCount, notesRoot)` and `curvySyncNotes` pages leaves
-against it, each carrying its authoritative `leafIndex`. Pages cannot straddle a
-commit, and the adapter asserts every leaf lands where it claims.
+`CurvyClient` keeps one copy of the committed notes tree, brought up to date by
+`sync()` and before every proof. Completed shards (16,384 notes each) are kept as
+their roots, the current shard as its notes, and every tracked note as its own
+inclusion path. Every read is pinned to one `curvySyncCheckpoint`, and the adapter
+asserts every leaf lands where it claims.
 
-`leaves_from_events` is the fallback for backends without snapshots. It requires
-events in chain order.
+| read | when |
+|---|---|
+| `curvySyncCheckpoint` | every sync |
+| `curvySyncNotes` from the last synced leaf | notes committed since the previous sync |
+| `curvyShardRoots`, then `curvySyncNotes` for the current shard | the first sync, and whenever the local tree does not match the checkpoint root |
+| `curvySyncNotes` for one completed shard | a tracked note in that shard that has no path yet; the shard must hash to its root |
 
-Both reconcile against the aggregator's on-chain root before anything is spent.
+A sync succeeds only when the tree matches both the checkpoint root and the
+aggregator's on-chain root and note count.
+
+| call | effect |
+|---|---|
+| `track_notes(&[TrackedNote])` | keep paths for these notes from the next sync on; a `leaf_index` limits recovery to that note's shard |
+| `untrack_notes(&[Fr])` | stop keeping paths for these notes, stored ones included |
+| `committed_leaf_indices(&[Fr])` | sync, then that sync's `SyncStatus` and each note's leaf index in its tree, `None` if not committed; the notes stay tracked |
+| `checkpoint_leaf_indices(&[Fr])` | the same at the backend's latest checkpoint, also while the chain is ahead of it; not for proofs |
+| `with_tree_store(Arc<dyn NotesTreeStore>)` | load the tree on the first sync and save it after every sync that changed it; a failed load fails the sync and is tried again by the next one |
+
+The client tracks the notes it prepares (`prepare_deposit`, `prepare_direct_shield`)
+or finds with `landed_shield_notes`, the unspent ones it finds with `scan()`, and the
+change notes of its aggregations. It untracks the inputs of a confirmed `withdraw`,
+`withdraw_with_scalar`, `aggregate`, `aggregate_to_known_owner`,
+`aggregate_pix_allocations` or `withdraw_pix_multi_owner`. Inputs of
+`build_pix_aggregation` and `build_pix_withdrawal` stay tracked until `untrack_notes`.
+
+A spend of a note with no path tracks it first, and looks up only the notes it spends:
+another tracked note that cannot be found fails `sync()`, not the spend. If no leaf
+index is known and the aggregator reports the note as included, completed shards are read
+newest first until the note is found. A note that is not included reads no shard, and its
+status is read again each time it is asked for.
+
+A store holds one client's tree, keyed by chain id and aggregator address; another
+deployment's bytes are ignored, as are bytes whose paths do not verify. A stored tree takes
+about 32 bytes per completed shard, 32 per note of the current shard (at most 512 KiB) and
+500 per tracked note.
+
+Backends whose `sync_checkpoint` returns `Unsupported` serve the whole tree through
+`notes_tree_snapshot`, or through the `CommittedNotes` event log when that returns
+`None`. The client then keeps every leaf, folds only new ones, and never saves to the
+store.
+
+`commit` appends its batch to the synced tree's frontier; the client's own tree moves
+only when a sync reads the committed batch. It fails before proving if the synced tree is
+known to hold a note or the aggregator reports one as committed.
 
 ## Running proofs
 

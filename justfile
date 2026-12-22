@@ -69,7 +69,7 @@ nextest-package package:
 
 # Prove and verify every bundled profile.
 test-proving: fetch-keys
-    cargo test --release -p curvy-witnesscalc -- --include-ignored --nocapture
+    cargo test --release -p curvy-witnesscalc -p curvy-sdk -- --include-ignored --nocapture
 
 # Optional salt, as in `just test-e2e 123456`, replays one specific run and is only
 # meaningful against a fresh chain.
