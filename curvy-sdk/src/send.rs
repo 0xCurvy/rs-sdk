@@ -104,7 +104,11 @@ fn fresh_scalar(seed: &[u8], counter: u64) -> BigUint {
     BigUint::from_bytes_be(&h.finalize())
 }
 
-/// Construct a distinct zero-value note for fixed-arity padding.
+/// Construct a distinct zero-value note for an input padding slot.
+///
+/// Its ephemeral key is a BabyJubJub point and its view tag is 0, neither of which a stealth
+/// output can have, so it must only fill private witness slots. An emitted output uses
+/// [`decoy_note`].
 pub fn zero_pad_note(owner_pub: (Fr, Fr), token: Fr, seed: &[u8], counter: u64) -> OwnedNote {
     OwnedNote {
         owner_pub,
@@ -116,24 +120,63 @@ pub fn zero_pad_note(owner_pub: (Fr, Fr), token: Fr, seed: &[u8], counter: u64) 
     }
 }
 
+/// A zero-value output note owned by `owner_pub` whose public record is drawn exactly as a real
+/// stealth output's.
+///
+/// The ephemeral key, view tag and ciphertext come from a stealth send to a fresh meta-key pair
+/// that is dropped on return: no one can discover the note, and its record passes every check
+/// [`publishes_stealth_record`] makes. Every emitted padding output must be built with this.
+pub fn decoy_note(owner_pub: (Fr, Fr), token: Fr) -> Result<OwnedNote> {
+    let (_k, _v, big_k, big_v) =
+        stealth::new_meta().map_err(|e| anyhow::anyhow!("decoy meta-keys: {e}"))?;
+    seal_note_for_owner(
+        &ViewerIdentity { big_k, big_v },
+        owner_pub,
+        Fr::from(0u64),
+        token,
+    )
+}
+
+/// Fill `outputs` with [`decoy_note`]s owned by `owner_pub` up to `arity` entries, and order
+/// them by note id, so that a slot does not tell which output it holds.
+pub fn pad_outputs(
+    outputs: &mut Vec<OwnedNote>,
+    arity: usize,
+    owner_pub: (Fr, Fr),
+    token: Fr,
+) -> Result<()> {
+    while outputs.len() < arity {
+        outputs.push(decoy_note(owner_pub, token)?);
+    }
+    outputs.sort_by_cached_key(OwnedNote::note_id);
+    Ok(())
+}
+
+/// Whether `note`'s public record has the shape of a stealth output: an ephemeral key on BN254
+/// G1 and a two-hex-digit view tag (`0x10..=0xff`).
+///
+/// A stealth output always passes. A note whose record fails is distinguishable from one on
+/// chain, which reveals how many of a fixed-arity proof's outputs are padding.
+pub fn publishes_stealth_record(note: &OwnedNote) -> bool {
+    let (x, y) = &note.ephemeral_key;
+    let point = format!(
+        "{}.{}",
+        curvy_core::field::fr_to_dec(x),
+        curvy_core::field::fr_to_dec(y)
+    );
+    (0x10..=0xff).contains(&note.view_tag) && stealth::is_valid_bn254_point(&point)
+}
+
 /// Construct a protocol fee note owned by `feeNotePublicKey`.
-/// A nonzero fee requires the collector's stealth identity.
+/// A nonzero fee requires the collector's stealth identity; a zero fee is a [`decoy_note`].
 pub fn fee_note(
     fee_recipient: Option<&Identity>,
     fee_pub: (Fr, Fr),
     amount: Fr,
     token: Fr,
-    seed: &[u8],
 ) -> Result<OwnedNote> {
     if amount == Fr::from(0u64) {
-        return Ok(OwnedNote {
-            owner_pub: fee_pub,
-            shared_secret: fr_from_biguint(&fresh_scalar(seed, 0xFEE1)),
-            ephemeral_key: eddsa::ephemeral_pub_key(&fresh_scalar(seed, 0xFEE2)),
-            view_tag: 0,
-            amount,
-            token,
-        });
+        return decoy_note(fee_pub, token);
     }
 
     let recipient = fee_recipient.ok_or_else(|| {
@@ -223,15 +266,85 @@ mod tests {
 
     #[test]
     fn a_zero_fee_needs_no_collector_identity() {
-        let note = fee_note(None, fee_pub(), Fr::from(0u64), Fr::from(1u64), b"seed")
+        let note = fee_note(None, fee_pub(), Fr::from(0u64), Fr::from(1u64))
             .expect("zero fee is always constructible");
         assert_eq!(note.owner_pub, fee_pub());
         assert_eq!(note.amount, Fr::from(0u64));
+        assert!(
+            publishes_stealth_record(&note),
+            "a zero fee note is emitted, so its record must look like a stealth output's"
+        );
+    }
+
+    fn stealth_recipient() -> Result<Identity> {
+        let (k, v, _, _) = stealth::new_meta()
+            .map_err(|error| anyhow::anyhow!("generate recipient fixture: {error}"))?;
+        Ok(crate::account::Account::from_meta_keys(&k, &v)?.identity())
+    }
+
+    #[test]
+    fn a_decoy_publishes_the_same_record_shape_as_a_real_output() -> Result<()> {
+        let recipient = stealth_recipient()?;
+        let owner = recipient.bjj_pub;
+        let token = Fr::from(1_u64);
+        for _ in 0..16 {
+            let real = seal_note(&recipient, Fr::from(5_u64), token)?;
+            let decoy = decoy_note(owner, token)?;
+            assert!(publishes_stealth_record(&real), "a real output passes");
+            assert!(
+                publishes_stealth_record(&decoy),
+                "a decoy passes the same checks"
+            );
+            assert!(
+                !curvy_core::babyjubjub::is_on_curve(decoy.ephemeral_key),
+                "a decoy's ephemeral key is not a BabyJubJub point"
+            );
+            assert_eq!(decoy.owner_pub, owner);
+            assert_eq!(decoy.amount, Fr::from(0_u64));
+            assert_eq!(decoy.token, token);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_input_padding_note_does_not_publish_a_stealth_record() {
+        let note = zero_pad_note((Fr::from(7_u64), Fr::from(8_u64)), Fr::from(1_u64), b"s", 0);
+        assert!(
+            !publishes_stealth_record(&note),
+            "input padding must never be emitted as an output"
+        );
+    }
+
+    #[test]
+    fn padded_outputs_keep_the_real_ones_and_fill_with_distinct_decoys() -> Result<()> {
+        let recipient = stealth_recipient()?;
+        let token = Fr::from(1_u64);
+        let real = seal_note(&recipient, Fr::from(5_u64), token)?;
+        let mut outputs = vec![real.clone()];
+        pad_outputs(&mut outputs, 9, recipient.bjj_pub, token)?;
+        assert_eq!(outputs.len(), 9);
+        assert_eq!(
+            outputs
+                .iter()
+                .filter(|note| note.note_id() == real.note_id())
+                .count(),
+            1
+        );
+        assert!(
+            outputs.is_sorted_by_key(OwnedNote::note_id),
+            "a slot does not depend on which output it holds"
+        );
+        assert!(outputs.iter().all(publishes_stealth_record));
+        let mut ids = outputs.iter().map(OwnedNote::note_id).collect::<Vec<_>>();
+        ids.sort_unstable_by_key(curvy_core::field::fr_to_dec);
+        ids.dedup();
+        assert_eq!(ids.len(), 9, "every output has its own note id");
+        Ok(())
     }
 
     #[test]
     fn a_non_zero_fee_without_a_collector_is_refused_rather_than_burned() {
-        let error = fee_note(None, fee_pub(), Fr::from(5u64), Fr::from(1u64), b"seed")
+        let error = fee_note(None, fee_pub(), Fr::from(5u64), Fr::from(1u64))
             .expect_err("a non-zero fee with no collector must not be constructible");
         let message = error.to_string();
         assert!(

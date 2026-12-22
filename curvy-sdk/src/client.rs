@@ -1,18 +1,20 @@
 //! Curvy transaction orchestration and local note-tree synchronization.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use curvy_core::eddsa::ScalarSigningKey;
 use curvy_core::field::{Fr, fr_from_biguint, fr_to_biguint, fr_to_dec};
-use curvy_core::imt::{Imt, IndexedMerkleTree};
+use curvy_core::imt::{Imt, NotesFrontier};
 use curvy_core::witness::{
     KnownOwner, NoteSigner, Proof, SeedNoteSigner, build_aggregation,
     build_bound_pending_commitment, build_withdrawal_with_signer,
 };
-use curvy_types::{CircuitFamily, CircuitRef, FeeConfig, Groth16Proof, OnchainNote, TxOutcome};
+use curvy_types::{
+    CircuitFamily, CircuitRef, Dec, FeeConfig, Groth16Proof, OnchainNote, TxOutcome,
+};
 use curvy_witnesscalc::pix::{build_pix_aggregation_with_signer, build_pix_multi_owner_withdrawal};
 use num_bigint::BigUint;
 use sha3::{Digest, Keccak256};
@@ -27,11 +29,13 @@ use crate::proving::{Proving, ProvingConfig};
 pub use crate::scan::Discovered;
 use crate::scan::scan_pending_events;
 use crate::send::{
-    ShieldKind, fee_note, seal_known_owner, seal_note, seal_note_for_owner, shield_net_amount,
-    zero_pad_note,
+    ShieldKind, fee_note, pad_outputs, seal_known_owner, seal_note, seal_note_for_owner,
+    shield_net_amount, zero_pad_note,
+};
+use crate::tree::{
+    NOTE_INCLUDED, NotesTreeState, NotesTreeStore, SyncStatus, TREE_DEPTH, TrackedNote,
 };
 
-const TREE_DEPTH: usize = 30;
 /// The pending-notes circuit's batch. A commit posts only its real note ids, up to this many.
 const BATCH_SIZE: usize = curvy_witnesscalc::pending::BATCH_SIZE;
 /// The most note ids one [`CurvyClient::commit`] takes.
@@ -39,6 +43,8 @@ pub const MAX_COMMIT_NOTES: usize = BATCH_SIZE;
 /// `commitPendingNotes` gas limit: a base plus an amount per posted note id.
 const COMMIT_GAS_BASE: u64 = 450_000;
 const COMMIT_GAS_PER_NOTE: u64 = 8_000;
+/// Note statuses read at once before a commit.
+const STATUS_READS: usize = 16;
 const SINGLE_MAX_INPUTS: u64 = 2;
 const SINGLE_MAX_OUTPUTS: u64 = 3;
 const PIX_AGGREGATION_MAX_INPUTS: u64 = 2;
@@ -424,12 +430,6 @@ pub struct PixAggregationResult {
     pub ledger: Vec<TxLedger>,
 }
 
-#[derive(Default)]
-struct Storage {
-    /// Committed note ids in leaf order.
-    tree_leaves: Vec<Fr>,
-}
-
 /// What this client has already spent for one signer.
 ///
 /// Necessary because no backend reports a nonce we can trust immediately after sending: the RPC
@@ -486,7 +486,9 @@ pub struct CurvyClient {
     pub aggregator: String,
     pub portal_factory: String,
     pub chain_id: u64,
-    storage: Mutex<Storage>,
+    /// The committed notes tree, shared by every operation of this client.
+    pub(crate) notes_tree: tokio::sync::Mutex<NotesTreeState>,
+    tree_store: Option<Arc<dyn NotesTreeStore>>,
     /// Per-signer transaction locks.
     nonce_locks: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<SignerNonce>>>>,
     proving: Arc<Proving>,
@@ -517,7 +519,8 @@ impl CurvyClient {
             aggregator,
             portal_factory,
             chain_id,
-            storage: Mutex::new(Storage::default()),
+            notes_tree: tokio::sync::Mutex::new(NotesTreeState::new()),
+            tree_store: None,
             nonce_locks: tokio::sync::Mutex::new(HashMap::new()),
             proving: Arc::new(Proving::new(ProvingConfig::default())),
         }
@@ -585,6 +588,8 @@ impl CurvyClient {
     /// Empty when nothing has landed as far as these reads can see. More than one entry means the
     /// note was shielded more than once, under different fees: each is a note the owner holds.
     /// An error means the reads failed, not that nothing landed.
+    ///
+    /// Tracks every note it returns, and stops tracking `note` if only other versions landed.
     pub async fn landed_shield_notes(
         &self,
         note: &OwnedNote,
@@ -665,6 +670,14 @@ impl CurvyClient {
                         });
                     }
                 }
+            }
+        }
+        if !landed.is_empty() {
+            let notes: Vec<&OwnedNote> = landed.iter().map(|found| &found.note).collect();
+            self.track_owned(&notes).await;
+            let id = note.note_id();
+            if notes.iter().all(|found| found.note_id() != id) {
+                self.untrack_notes(&[id]).await;
             }
         }
         Ok(landed)
@@ -885,11 +898,13 @@ impl CurvyClient {
             .portals
             .entry_portal_address(&owner_hash_dec, &recovery.to_string())
             .await?;
+        let note = OwnedNote {
+            amount: u128_fr(net),
+            ..sealed
+        };
+        self.track_owned(&[&note]).await;
         Ok(PreparedDeposit {
-            note: OwnedNote {
-                amount: u128_fr(net),
-                ..sealed
-            },
+            note,
             onchain_note,
             portal_address,
             gross,
@@ -1073,11 +1088,13 @@ impl CurvyClient {
             ],
             view_tag: sealed.view_tag as u64,
         };
+        let note = OwnedNote {
+            amount: u128_fr(net),
+            ..sealed
+        };
+        self.track_owned(&[&note]).await;
         Ok(PreparedDirectShield {
-            note: OwnedNote {
-                amount: u128_fr(net),
-                ..sealed
-            },
+            note,
             onchain_note,
             gross,
         })
@@ -1252,74 +1269,229 @@ impl CurvyClient {
 
     // Note-tree synchronization.
 
-    /// Rebuild the local note tree and reconcile it against the chain root.
-    pub async fn sync(&self) -> Result<Vec<Fr>> {
-        let mut last_local_root = String::new();
-        let mut last_index_root = None;
-        let mut last_leaf_count = 0usize;
-        let mut last_chain_state = curvy_types::AggregatorState::default();
-        for _ in 0..20 {
-            let (leaves, index_root) = match self.notes.notes_tree_snapshot().await? {
-                Some(snapshot) => (
-                    snapshot
-                        .leaves
-                        .iter()
-                        .map(|id| parse_fr_decimal(id, "snapshot note id"))
-                        .collect::<Result<Vec<_>>>()?,
-                    Some(snapshot.notes_root),
-                ),
-                None => (self.leaves_from_events().await?, None),
-            };
+    /// Keep the notes tree in `store` between runs.
+    ///
+    /// The stored tree is read on the first sync and written after every sync that
+    /// changed it. Store errors fail the sync that hit them.
+    pub fn with_tree_store(mut self, store: Arc<dyn NotesTreeStore>) -> Self {
+        self.notes_tree.get_mut().reload();
+        self.tree_store = Some(store);
+        self
+    }
 
-            last_local_root = fr_to_dec(&Imt::from_leaves(TREE_DEPTH, &leaves).root());
-            last_leaf_count = leaves.len();
-            last_index_root = index_root;
-            last_chain_state = self.anchor.state().await?;
-            let snapshot_is_consistent = last_index_root
-                .as_ref()
-                .is_none_or(|root| *root == last_local_root);
-            if snapshot_is_consistent
-                && last_chain_state.current_note_index as usize == last_leaf_count
-                && last_chain_state.current_notes_root == last_local_root
+    /// Bring the local notes tree up to the indexer and reconcile it against the chain.
+    ///
+    /// Reads only the notes committed since the previous sync. Tracked notes are placed in
+    /// the tree, so later proofs for them need no further reads.
+    pub async fn sync(&self) -> Result<SyncStatus> {
+        let mut state = self.notes_tree.lock().await;
+        self.sync_locked(&mut state, None).await
+    }
+
+    /// Keep inclusion paths for `notes`, so spending them needs no shard reads.
+    ///
+    /// Takes effect at the next sync. Notes this client prepares or scans, and the change
+    /// notes of its aggregations, are tracked without this call.
+    pub async fn track_notes(&self, notes: &[TrackedNote]) {
+        self.notes_tree.lock().await.track(notes);
+    }
+
+    /// Stop keeping inclusion paths for `note_ids`. Inputs of a confirmed spend are
+    /// untracked without this call.
+    pub async fn untrack_notes(&self, note_ids: &[Fr]) {
+        self.notes_tree.lock().await.untrack(note_ids);
+    }
+
+    /// Sync, then the leaf index of each of `note_ids` in that same tree, `None` for a note not
+    /// in it.
+    ///
+    /// The ids stay tracked until [`Self::untrack_notes`], so asking again is cheap.
+    pub async fn committed_leaf_indices(
+        &self,
+        note_ids: &[Fr],
+    ) -> Result<(SyncStatus, Vec<Option<u64>>)> {
+        let (status, proofs) = self.note_proofs(note_ids).await?;
+        let indices = proofs
+            .into_iter()
+            .map(|proof| proof.map(|proof| proof.leaf_index))
+            .collect();
+        Ok((status, indices))
+    }
+
+    /// The leaf index of each of `note_ids` in the notes tree at the backend's latest
+    /// checkpoint, `None` for a note not in it, with that checkpoint's status.
+    ///
+    /// Does not wait for the chain to match the checkpoint, so it also answers while the chain is
+    /// ahead of it. A note the aggregator does not report as committed yet may count as absent
+    /// until it does. A proof needs the matching tree of [`Self::committed_leaf_indices`]. The
+    /// ids stay tracked until [`Self::untrack_notes`].
+    pub async fn checkpoint_leaf_indices(
+        &self,
+        note_ids: &[Fr],
+    ) -> Result<(SyncStatus, Vec<Option<u64>>)> {
+        let mut state = self.notes_tree.lock().await;
+        state.track(
+            &note_ids
+                .iter()
+                .copied()
+                .map(TrackedNote::new)
+                .collect::<Vec<_>>(),
+        );
+        self.load_tree(&mut state).await?;
+        if !state.refresh(self.notes.as_ref()).await? {
+            bail!("sync: index did not reconcile with its own checkpoint root");
+        }
+        state
+            .resolve(self.notes.as_ref(), self.anchor.as_ref(), Some(note_ids))
+            .await?;
+        let indices = state
+            .proofs(note_ids)
+            .into_iter()
+            .map(|proof| proof.map(|proof| proof.leaf_index))
+            .collect();
+        Ok((state.status(), indices))
+    }
+
+    /// Bring the tree to the chain's state and save it. `wanted` limits the tracked notes that
+    /// are looked up in completed shards, see [`NotesTreeState::resolve`].
+    async fn sync_locked(
+        &self,
+        state: &mut NotesTreeState,
+        wanted: Option<&[Fr]>,
+    ) -> Result<SyncStatus> {
+        self.load_tree(state).await?;
+        let mut consistent = false;
+        let mut chain_state = curvy_types::AggregatorState::default();
+        for _ in 0..20 {
+            consistent = state.refresh(self.notes.as_ref()).await?;
+            chain_state = self.anchor.state().await?;
+            let status = state.status();
+            if consistent
+                && chain_state.current_note_index == status.leaf_count
+                && chain_state.current_notes_root == fr_to_dec(&status.notes_root)
             {
-                self.storage.lock().unwrap().tree_leaves = leaves.clone();
-                return Ok(leaves);
+                state
+                    .resolve(self.notes.as_ref(), self.anchor.as_ref(), wanted)
+                    .await?;
+                self.save_tree(state).await?;
+                return Ok(status);
             }
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
-        let index_root = last_index_root.as_deref().unwrap_or("event-log fallback");
+        let status = state.status();
         bail!(
-            "sync: index did not reconcile after retries: {last_leaf_count} indexed leaves build root \
-             {last_local_root}; checkpoint root {index_root}; chain noteIndex {} has root {}. A fresh \
-             Anvil paired with persisted Blokli SQLite files is stale; start the stack with a new \
-             /data directory",
-            last_chain_state.current_note_index,
-            last_chain_state.current_notes_root,
+            "sync: index did not reconcile after retries: {} indexed leaves build root {} ({}); \
+             chain noteIndex {} has root {}. A fresh Anvil paired with persisted Blokli SQLite \
+             files is stale; start the stack with a new /data directory",
+            status.leaf_count,
+            fr_to_dec(&status.notes_root),
+            if consistent {
+                "matches the index"
+            } else {
+                "differs from the index"
+            },
+            chain_state.current_note_index,
+            chain_state.current_notes_root,
         )
     }
 
-    /// Rebuild the leaf log from ordered `CommittedNotes` events.
-    async fn leaves_from_events(&self) -> Result<Vec<Fr>> {
-        let head = self.notes.head_block().await?;
-        let mut committed = self.notes.committed_notes(0, head).await?;
-        committed.sort_by_key(|event| event.batch_index);
-        let mut leaves = Vec::new();
-        for event in &committed {
-            for note_id in &event.note_ids {
-                let field = parse_fr_decimal(note_id, "committed note id")?;
-                if field != Fr::from(0u64) {
-                    leaves.push(field);
+    async fn load_tree(&self, state: &mut NotesTreeState) -> Result<()> {
+        if !state.needs_load() {
+            return Ok(());
+        }
+        let Some(store) = &self.tree_store else {
+            state.mark_loaded();
+            return Ok(());
+        };
+        // A failed load is tried again by the next sync, so it never replaces the stored tree.
+        let bytes = store.load().await.context("load the notes tree")?;
+        // Bytes from another chain or an unreadable format leave the client cold.
+        let restored = bytes.and_then(|bytes| {
+            NotesTreeState::decode(&bytes, self.chain_id, &self.aggregator)
+                .ok()
+                .flatten()
+        });
+        match restored {
+            Some(restored) => state.restore(restored),
+            None => state.mark_loaded(),
+        }
+        Ok(())
+    }
+
+    async fn save_tree(&self, state: &mut NotesTreeState) -> Result<()> {
+        let Some(store) = &self.tree_store else {
+            return Ok(());
+        };
+        if !state.needs_save() {
+            return Ok(());
+        }
+        if let Some(bytes) = state.encode(self.chain_id, &self.aggregator)? {
+            store.save(&bytes).await.context("save the notes tree")?;
+        }
+        state.mark_saved();
+        Ok(())
+    }
+
+    /// Sync, then the inclusion paths of `note_ids` against that tree's root; `None` for a note
+    /// not in it. The ids become tracked.
+    async fn note_proofs(&self, note_ids: &[Fr]) -> Result<(SyncStatus, Vec<Option<Proof>>)> {
+        let mut state = self.notes_tree.lock().await;
+        let tracked: Vec<TrackedNote> = note_ids.iter().copied().map(TrackedNote::new).collect();
+        state.track(&tracked);
+        let status = self.sync_locked(&mut state, Some(note_ids)).await?;
+        Ok((status, state.proofs(note_ids)))
+    }
+
+    /// Sync, then the tree's frontier for appending `pending_ids`. Fails if the synced tree
+    /// is known to hold one of them.
+    async fn commitment_frontier(&self, pending_ids: &[Fr]) -> Result<NotesFrontier> {
+        let mut state = self.notes_tree.lock().await;
+        self.sync_locked(&mut state, Some(&[])).await?;
+        if let Some(note_id) = pending_ids.iter().find(|id| state.holds(**id)) {
+            bail!("commit: note {} is already committed", fr_to_dec(note_id));
+        }
+        state.commitment_frontier()
+    }
+
+    /// Fails if the aggregator reports any of `note_ids` as committed.
+    async fn ensure_not_committed(&self, note_ids: &[Fr]) -> Result<()> {
+        for chunk in note_ids.chunks(STATUS_READS) {
+            let mut reads = tokio::task::JoinSet::new();
+            for note_id in chunk {
+                let anchor = Arc::clone(&self.anchor);
+                let note_id = fr_to_dec(note_id);
+                reads.spawn(async move {
+                    let status = anchor.note_status(&note_id).await;
+                    (note_id, status)
+                });
+            }
+            while let Some(read) = reads.join_next().await {
+                let (note_id, status) = read.context("commit: read a note status")?;
+                if status? == NOTE_INCLUDED {
+                    bail!("commit: note {note_id} is already committed");
                 }
             }
         }
-        Ok(leaves)
+        Ok(())
+    }
+
+    /// Tracks the notes that carry value; one that does not is never spent.
+    async fn track_owned(&self, notes: &[&OwnedNote]) {
+        let tracked: Vec<TrackedNote> = notes
+            .iter()
+            .filter(|note| note.amount != Fr::from(0u64))
+            .map(|note| TrackedNote::new(note.note_id()))
+            .collect();
+        self.track_notes(&tracked).await;
     }
 
     // Pending-note commitments.
 
     /// Commit pending note ids into the notes tree.
     ///
-    /// Takes up to [`MAX_COMMIT_NOTES`] (256) ids, and posts only those ids.
+    /// Takes up to [`MAX_COMMIT_NOTES`] (256) ids, and posts only those ids. Fails before
+    /// proving if the synced tree is known to hold one of them, or the aggregator reports one as
+    /// committed.
     ///
     /// `family` is the family the aggregator released the pending-notes circuit under: `Pix` on
     /// Gnosis, `Core` on the other chains. An aggregator that has not released it reverts the
@@ -1352,10 +1524,9 @@ impl CurvyClient {
             bail!("commit cannot include the same note id twice");
         }
 
-        let leaves = self.sync().await?;
-        let mut tree = IndexedMerkleTree::from_leaves(TREE_DEPTH, &leaves)
-            .context("rebuild the committed notes tree")?;
-        // Appends the ids to the local tree and binds the words the contract will hash:
+        let mut tree = self.commitment_frontier(pending_ids).await?;
+        self.ensure_not_committed(pending_ids).await?;
+        // Appends the ids to the frontier and binds the words the contract will hash:
         // [paddedIds..., currentRoot, newRoot, currentIndex, newIndex].
         let pending = build_bound_pending_commitment(&mut tree, BATCH_SIZE, pending_ids)
             .context("pending-notes commitment")?;
@@ -1514,18 +1685,12 @@ impl CurvyClient {
         let token_dec = fr_to_dec(&token);
 
         // Build the input inclusion proof.
-        let leaves = self.sync().await?;
-        let note_a_id = note_a.note_id();
-        let idx = leaves
-            .iter()
-            .position(|l| *l == note_a_id)
+        let (SyncStatus { notes_root, .. }, mut proofs) =
+            self.note_proofs(&[note_a.note_id()]).await?;
+        let a_proof = proofs
+            .pop()
+            .flatten()
             .context("aggregate: note A not found in committed tree (commit first?)")?;
-        let tree = Imt::from_leaves(TREE_DEPTH, &leaves);
-        let notes_root = tree.root();
-        let a_proof = Proof {
-            leaf_index: idx as u64,
-            siblings: tree.create_proof(idx).siblings,
-        };
 
         // Calculate circuit values.
         let net = fr_u128(&note_a.amount)?;
@@ -1546,13 +1711,19 @@ impl CurvyClient {
             .checked_sub(outgoing)
             .context("aggregate: note value too small for amount+fee")?;
 
-        // Derive distinct padding and fee notes.
+        // Seed for the input padding note.
         let seed = curvy_core::field::fr_to_be_32(&note_a.shared_secret);
 
-        // Outputs: recipient, change, pad. Inputs: note and pad.
+        // Outputs: recipient, change and pad, ordered by note id. Inputs: note and pad.
         let change_note = seal_note(&spender.identity(), u128_fr(change), token)?;
-        let pad_out = zero_pad_note(spender.bjj_pub, token, &seed, 1);
-        let output_notes = vec![b_note.to_core(), change_note.to_core(), pad_out.to_core()];
+        let mut outputs = vec![b_note.clone(), change_note.clone()];
+        pad_outputs(
+            &mut outputs,
+            SINGLE_MAX_OUTPUTS as usize,
+            spender.bjj_pub,
+            token,
+        )?;
+        let output_notes = outputs.iter().map(OwnedNote::to_core).collect::<Vec<_>>();
 
         let pad_in = zero_pad_note(spender.bjj_pub, token, &seed, 2);
         let input_notes = vec![note_a.to_core(), pad_in.to_core()];
@@ -1569,7 +1740,7 @@ impl CurvyClient {
             parse_fr_decimal(&fees.fee_note_public_key[0], "fee public key x")?,
             parse_fr_decimal(&fees.fee_note_public_key[1], "fee public key y")?,
         );
-        let fee_n = fee_note(fee_recipient, fee_pub, u128_fr(fee_amount), token, &seed)?;
+        let fee_n = fee_note(fee_recipient, fee_pub, u128_fr(fee_amount), token)?;
 
         let w = build_aggregation(
             &input_notes,
@@ -1639,6 +1810,8 @@ impl CurvyClient {
                 recovered
             }
         };
+        self.track_owned(&[&change_note]).await;
+        self.untrack_notes(&[note_a.note_id()]).await;
         Ok((b_note, vec![ledger]))
     }
 
@@ -1708,28 +1881,20 @@ impl CurvyClient {
             bail!("PIX relayer owner must differ from the funding account");
         }
 
-        let leaves = self.sync().await?;
-        let tree = Imt::from_leaves(TREE_DEPTH, &leaves);
-        let notes_root = tree.root();
+        let input_ids: Vec<Fr> = input_notes.iter().map(OwnedNote::note_id).collect();
+        let (SyncStatus { notes_root, .. }, proofs) = self.note_proofs(&input_ids).await?;
         let mut circuit_inputs = Vec::with_capacity(PIX_AGGREGATION_MAX_INPUTS as usize);
         let mut input_proofs = Vec::with_capacity(PIX_AGGREGATION_MAX_INPUTS as usize);
-        for note in input_notes {
-            let note_id = note.note_id();
-            let index = leaves
-                .iter()
-                .position(|leaf| *leaf == note_id)
-                .context("PIX aggregation input not found in committed tree")?;
+        for ((note, note_id), proof) in input_notes.iter().zip(&input_ids).zip(proofs) {
+            let proof = proof.context("PIX aggregation input not found in committed tree")?;
             if circuit_inputs
                 .iter()
-                .any(|input: &curvy_core::witness::Note| input.id() == note_id)
+                .any(|input: &curvy_core::witness::Note| input.id() == *note_id)
             {
                 bail!("PIX aggregation cannot spend the same note twice");
             }
             circuit_inputs.push(note.to_core());
-            input_proofs.push(Proof {
-                leaf_index: index as u64,
-                siblings: tree.create_proof(index).siblings,
-            });
+            input_proofs.push(proof);
         }
 
         let fees = self.fees.fees().await?;
@@ -1781,15 +1946,13 @@ impl CurvyClient {
             regular_outputs.push(note.clone());
         }
 
+        pad_outputs(
+            &mut regular_outputs,
+            PIX_AGGREGATION_MAX_OUTPUTS as usize,
+            spender.bjj_pub,
+            token,
+        )?;
         let seed = curvy_core::field::fr_to_be_32(&input_notes[0].shared_secret);
-        while regular_outputs.len() < PIX_AGGREGATION_MAX_OUTPUTS as usize {
-            regular_outputs.push(zero_pad_note(
-                spender.bjj_pub,
-                token,
-                &seed,
-                0x5049_5800 + regular_outputs.len() as u64,
-            ));
-        }
         while circuit_inputs.len() < PIX_AGGREGATION_MAX_INPUTS as usize {
             circuit_inputs
                 .push(zero_pad_note(spender.bjj_pub, token, &seed, 0x5049_5810).to_core());
@@ -1803,13 +1966,7 @@ impl CurvyClient {
             parse_fr_decimal(&fees.fee_note_public_key[0], "fee public key x")?,
             parse_fr_decimal(&fees.fee_note_public_key[1], "fee public key y")?,
         );
-        let fee = fee_note(
-            fee_recipient,
-            fee_public_key,
-            u128_fr(fee_amount),
-            token,
-            &seed,
-        )?;
+        let fee = fee_note(fee_recipient, fee_public_key, u128_fr(fee_amount), token)?;
         let signer = SeedNoteSigner::new(&spender.k).context("spender key")?;
         let core_outputs = regular_outputs
             .iter()
@@ -1859,6 +2016,7 @@ impl CurvyClient {
             PIX_AGGREGATION_MAX_INPUTS as usize,
             &bound.words,
         )?;
+        self.track_owned(&[&change]).await;
         Ok(PixAggregationRequest {
             proof: bound.proof,
             public_signals: bound.words,
@@ -1942,8 +2100,12 @@ impl CurvyClient {
         let request = self
             .build_pix_aggregation(spender, input_notes, allocations, relayer, fee_recipient)
             .await?;
-        self.submit_pix_aggregation(request, submitter_priv, route)
-            .await
+        let result = self
+            .submit_pix_aggregation(request, submitter_priv, route)
+            .await?;
+        let spent: Vec<Fr> = input_notes.iter().map(OwnedNote::note_id).collect();
+        self.untrack_notes(&spent).await;
+        Ok(result)
     }
 
     // Withdrawal.
@@ -1971,18 +2133,12 @@ impl CurvyClient {
         let token = note.token;
         let token_dec = fr_to_dec(&token);
 
-        let leaves = self.sync().await?;
-        let nid = note.note_id();
-        let idx = leaves
-            .iter()
-            .position(|l| *l == nid)
+        let (SyncStatus { notes_root, .. }, mut proofs) =
+            self.note_proofs(&[note.note_id()]).await?;
+        let proof = proofs
+            .pop()
+            .flatten()
             .context("withdraw: note not found in committed tree (commit it first)")?;
-        let tree = Imt::from_leaves(TREE_DEPTH, &leaves);
-        let notes_root = tree.root();
-        let proof = Proof {
-            leaf_index: idx as u64,
-            siblings: tree.create_proof(idx).siblings,
-        };
 
         let dest_dec = curvy_abi::address_to_u160_dec(destination)?;
         let destination_fr = parse_fr_decimal(&dest_dec, "withdrawal destination")?;
@@ -2049,6 +2205,7 @@ impl CurvyClient {
                 recovered
             }
         };
+        self.untrack_notes(&[note.note_id()]).await;
         Ok((delivered, vec![ledger]))
     }
 
@@ -2074,18 +2231,12 @@ impl CurvyClient {
             bail!("withdrawal signer does not own the supplied note");
         }
 
-        let leaves = self.sync().await?;
-        let note_id = note.note_id();
-        let index = leaves
-            .iter()
-            .position(|leaf| *leaf == note_id)
+        let (SyncStatus { notes_root, .. }, mut proofs) =
+            self.note_proofs(&[note.note_id()]).await?;
+        let proof = proofs
+            .pop()
+            .flatten()
             .context("withdrawal: note not found in committed tree")?;
-        let tree = Imt::from_leaves(TREE_DEPTH, &leaves);
-        let notes_root = tree.root();
-        let proof = Proof {
-            leaf_index: index as u64,
-            siblings: tree.create_proof(index).siblings,
-        };
 
         let destination_decimal = curvy_abi::address_to_u160_dec(destination)?;
         let destination_field = parse_fr_decimal(&destination_decimal, "withdrawal destination")?;
@@ -2149,6 +2300,7 @@ impl CurvyClient {
                 recovered
             }
         };
+        self.untrack_notes(&[note.note_id()]).await;
         Ok((delivered, vec![ledger]))
     }
 
@@ -2176,28 +2328,20 @@ impl CurvyClient {
             }
         }
 
-        let leaves = self.sync().await?;
-        let tree = Imt::from_leaves(TREE_DEPTH, &leaves);
-        let notes_root = tree.root();
+        let input_ids: Vec<Fr> = spends.iter().map(|(_, note)| note.note_id()).collect();
+        let (SyncStatus { notes_root, .. }, proofs) = self.note_proofs(&input_ids).await?;
         let mut input_notes = Vec::with_capacity(PIX_WITHDRAWAL_MAX_INPUTS as usize);
         let mut input_proofs = Vec::with_capacity(PIX_WITHDRAWAL_MAX_INPUTS as usize);
-        for (_signer, note) in spends {
-            let note_id = note.note_id();
+        for (((_signer, note), note_id), proof) in spends.iter().zip(&input_ids).zip(proofs) {
             if input_notes
                 .iter()
-                .any(|input: &curvy_core::witness::Note| input.id() == note_id)
+                .any(|input: &curvy_core::witness::Note| input.id() == *note_id)
             {
                 bail!("PIX withdrawal cannot spend the same note twice");
             }
-            let index = leaves
-                .iter()
-                .position(|leaf| *leaf == note_id)
-                .context("PIX withdrawal note not found in committed tree")?;
+            let proof = proof.context("PIX withdrawal note not found in committed tree")?;
             input_notes.push(note.to_core());
-            input_proofs.push(Proof {
-                leaf_index: index as u64,
-                siblings: tree.create_proof(index).siblings,
-            });
+            input_proofs.push(proof);
         }
 
         let padding_signer = spends[0].0;
@@ -2331,13 +2475,20 @@ impl CurvyClient {
         route: Route,
     ) -> Result<(u128, Vec<TxLedger>)> {
         let request = self.build_pix_withdrawal(spends, destination).await?;
-        self.submit_pix_withdrawal(&request, submitter_priv, route)
-            .await
+        let result = self
+            .submit_pix_withdrawal(&request, submitter_priv, route)
+            .await?;
+        let spent: Vec<Fr> = spends.iter().map(|(_, note)| note.note_id()).collect();
+        self.untrack_notes(&spent).await;
+        Ok(result)
     }
 
     // Note scanning.
 
     /// Fetch and scan all indexed pending events for notes owned by `account`.
+    ///
+    /// Returns every note found. Tracks those whose nullifier is not committed yet and stops
+    /// tracking the others.
     ///
     /// Call [`crate::scan_pending_note`] or [`crate::scan_pending_event`] instead
     /// when the pending-note data has already been fetched. Those pure functions
@@ -2345,7 +2496,26 @@ impl CurvyClient {
     pub async fn scan(&self, account: &Account) -> Result<Vec<Discovered>> {
         let head = self.notes.head_block().await?;
         let events = self.notes.pending_notes(0, head).await?;
-        scan_pending_events(account, &events)
+        let discovered = scan_pending_events(account, &events)?;
+        if discovered.is_empty() {
+            return Ok(discovered);
+        }
+        let head = self.notes.head_block().await?;
+        let spent: HashSet<Dec> = self
+            .notes
+            .committed_nullifiers(0, head)
+            .await?
+            .into_iter()
+            .flat_map(|event| event.nullifiers)
+            .collect();
+        let (spent, owned): (Vec<&OwnedNote>, Vec<&OwnedNote>) = discovered
+            .iter()
+            .map(|found| &found.owned_note)
+            .partition(|note| spent.contains(&fr_to_dec(&note.nullifier())));
+        let spent: Vec<Fr> = spent.into_iter().map(OwnedNote::note_id).collect();
+        self.untrack_notes(&spent).await;
+        self.track_owned(&owned).await;
+        Ok(discovered)
     }
 }
 
@@ -2425,7 +2595,10 @@ fn minimum_pix_input_value(
 /// Rebuild the real depth-6 per-token gas-fee tree and return `(siblings, root)` for
 /// `token`. Leaf[tokenId] = that token's `pendingNoteCommitment`; the root must equal
 /// the on-chain `commitmentFeeRoot`.
-fn real_gas_fee_proof(fees: &FeeConfig, token_dec: &str) -> Result<(Vec<String>, String)> {
+pub(crate) fn real_gas_fee_proof(
+    fees: &FeeConfig,
+    token_dec: &str,
+) -> Result<(Vec<String>, String)> {
     const GAS_TREE_DEPTH: usize = 6;
     let n = 1usize << GAS_TREE_DEPTH;
     let mut leaves = vec![Fr::from(0u64); n];
@@ -3120,6 +3293,27 @@ mod landed_shield_tests {
             landed(&chain, &prepared, 49_257_800).await,
             vec![(LANDED_NET, 2)]
         );
+    }
+
+    #[tokio::test]
+    async fn a_shield_that_landed_at_another_amount_replaces_the_prepared_note_in_tracking() {
+        let chain = Chain::with_commitment_fee(PREPARED_FEE);
+        let client = client(chain.clone());
+        let prepared = client
+            .prepare_direct_shield(&account(7), GROSS, TOKEN)
+            .await
+            .unwrap();
+        let prepared_id = prepared.note.note_id();
+        assert!(client.notes_tree.lock().await.tracks(prepared_id));
+
+        chain.land(&prepared.note, LANDED_NET, 49_257_897, 2);
+        let landed = client
+            .landed_shield_notes(&prepared.note, prepared.gross, ShieldKind::Direct, 0)
+            .await
+            .unwrap();
+        let state = client.notes_tree.lock().await;
+        assert!(state.tracks(landed[0].note.note_id()));
+        assert!(!state.tracks(prepared_id));
     }
 
     #[tokio::test]

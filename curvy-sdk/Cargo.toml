@@ -10,6 +10,7 @@ description = "Client orchestration for the Curvy shielded pool: notes, allocati
 # Client orchestration over chain and proving adapters.
 
 [dependencies]
+async-trait = { workspace = true }
 curvy-core = { workspace = true }
 curvy-witnesscalc = { workspace = true }
 curvy-chain-api = { workspace = true }
@@ -24,6 +25,3 @@ anyhow = { workspace = true }
 tokio = { workspace = true }
 rayon = { workspace = true }
 hex = { workspace = true }
-
-[dev-dependencies]
-async-trait = { workspace = true }

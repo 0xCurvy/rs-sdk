@@ -7,6 +7,7 @@ pub mod client;
 pub mod proving;
 pub mod scan;
 pub mod send;
+pub mod tree;
 
 pub use account::{Account, Identity, OwnedNote, ScanRecipient, Viewer, ViewerIdentity};
 pub use client::{
@@ -18,6 +19,7 @@ pub use curvy_types::{CircuitFamily, CircuitRef, PendingNote, PendingNotesEvent}
 pub use proving::ProvingConfig;
 pub use scan::{Discovered, scan_pending_event, scan_pending_note, scan_pending_note_with_viewer};
 pub use send::ShieldKind;
+pub use tree::{NotesTreeStore, SyncStatus, TrackedNote};
 
 /// Re-export the shared field and cryptography types.
 pub use curvy_core;
