@@ -615,6 +615,14 @@ pub async fn run() -> Result<E2eReport> {
     if second.emitted_notes.len() != 10 || second.ledger[0].backend != "blokli" {
         bail!("second aggregation did not emit ten notes through Blokli");
     }
+    // Five real outputs and four padding outputs: the padding must not be told apart on chain.
+    if !second
+        .emitted_notes
+        .iter()
+        .all(curvy_sdk::send::publishes_stealth_record)
+    {
+        bail!("second aggregation emitted a padding note distinguishable from a stealth output");
+    }
     record.finish(
         "aggregate (2,9) - 3 allocations",
         format!(

@@ -27,8 +27,8 @@ use crate::proving::{Proving, ProvingConfig};
 pub use crate::scan::Discovered;
 use crate::scan::scan_pending_events;
 use crate::send::{
-    ShieldKind, fee_note, seal_known_owner, seal_note, seal_note_for_owner, shield_net_amount,
-    zero_pad_note,
+    ShieldKind, fee_note, pad_outputs, seal_known_owner, seal_note, seal_note_for_owner,
+    shield_net_amount, zero_pad_note,
 };
 
 const TREE_DEPTH: usize = 30;
@@ -1546,13 +1546,19 @@ impl CurvyClient {
             .checked_sub(outgoing)
             .context("aggregate: note value too small for amount+fee")?;
 
-        // Derive distinct padding and fee notes.
+        // Seed for the input padding note.
         let seed = curvy_core::field::fr_to_be_32(&note_a.shared_secret);
 
-        // Outputs: recipient, change, pad. Inputs: note and pad.
+        // Outputs: recipient, change and pad, ordered by note id. Inputs: note and pad.
         let change_note = seal_note(&spender.identity(), u128_fr(change), token)?;
-        let pad_out = zero_pad_note(spender.bjj_pub, token, &seed, 1);
-        let output_notes = vec![b_note.to_core(), change_note.to_core(), pad_out.to_core()];
+        let mut outputs = vec![b_note.clone(), change_note.clone()];
+        pad_outputs(
+            &mut outputs,
+            SINGLE_MAX_OUTPUTS as usize,
+            spender.bjj_pub,
+            token,
+        )?;
+        let output_notes = outputs.iter().map(OwnedNote::to_core).collect::<Vec<_>>();
 
         let pad_in = zero_pad_note(spender.bjj_pub, token, &seed, 2);
         let input_notes = vec![note_a.to_core(), pad_in.to_core()];
@@ -1569,7 +1575,7 @@ impl CurvyClient {
             parse_fr_decimal(&fees.fee_note_public_key[0], "fee public key x")?,
             parse_fr_decimal(&fees.fee_note_public_key[1], "fee public key y")?,
         );
-        let fee_n = fee_note(fee_recipient, fee_pub, u128_fr(fee_amount), token, &seed)?;
+        let fee_n = fee_note(fee_recipient, fee_pub, u128_fr(fee_amount), token)?;
 
         let w = build_aggregation(
             &input_notes,
@@ -1781,15 +1787,13 @@ impl CurvyClient {
             regular_outputs.push(note.clone());
         }
 
+        pad_outputs(
+            &mut regular_outputs,
+            PIX_AGGREGATION_MAX_OUTPUTS as usize,
+            spender.bjj_pub,
+            token,
+        )?;
         let seed = curvy_core::field::fr_to_be_32(&input_notes[0].shared_secret);
-        while regular_outputs.len() < PIX_AGGREGATION_MAX_OUTPUTS as usize {
-            regular_outputs.push(zero_pad_note(
-                spender.bjj_pub,
-                token,
-                &seed,
-                0x5049_5800 + regular_outputs.len() as u64,
-            ));
-        }
         while circuit_inputs.len() < PIX_AGGREGATION_MAX_INPUTS as usize {
             circuit_inputs
                 .push(zero_pad_note(spender.bjj_pub, token, &seed, 0x5049_5810).to_core());
@@ -1803,13 +1807,7 @@ impl CurvyClient {
             parse_fr_decimal(&fees.fee_note_public_key[0], "fee public key x")?,
             parse_fr_decimal(&fees.fee_note_public_key[1], "fee public key y")?,
         );
-        let fee = fee_note(
-            fee_recipient,
-            fee_public_key,
-            u128_fr(fee_amount),
-            token,
-            &seed,
-        )?;
+        let fee = fee_note(fee_recipient, fee_public_key, u128_fr(fee_amount), token)?;
         let signer = SeedNoteSigner::new(&spender.k).context("spender key")?;
         let core_outputs = regular_outputs
             .iter()
